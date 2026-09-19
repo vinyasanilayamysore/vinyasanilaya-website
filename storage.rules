@@ -8,15 +8,17 @@ service firebase.storage {
     match /identity_proofs/{allPaths=**} {
       // Allow public read so download URLs work; allow write for uploads
       allow read: if true;
-      allow write: if request.resource.size < 5 * 1024 * 1024 // 5MB max
-                   && request.resource.contentType.matches('image/.*');
+      allow create, update: if request.resource.size < 5 * 1024 * 1024 // 5MB max
+                            && request.resource.contentType.matches('image/.*');
+      allow delete: if true;
     }
 
     // Rules for Guest Selfies
     match /selfies/{allPaths=**} {
       allow read: if true;
-      allow write: if request.resource.size < 2 * 1024 * 1024 // 2MB max
-                   && request.resource.contentType.matches('image/.*');
+      allow create, update: if request.resource.size < 2 * 1024 * 1024 // 2MB max
+                            && request.resource.contentType.matches('image/.*');
+      allow delete: if true;
     }
   }
 }
