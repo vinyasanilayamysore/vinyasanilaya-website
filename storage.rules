@@ -1,8 +1,22 @@
 rules_version = '2';
+
+// Security rules for Vinyasa Nilaya Guest Portal
 service firebase.storage {
   match /b/{bucket}/o {
-    match /qid_images/{allPaths=**} {
-      allow read, write: if request.auth != null;
+    
+    // Rules for Identity Proofs (Aadhaar, Passport, etc.)
+    match /identity_proofs/{allPaths=**} {
+      // Allow public read so download URLs work; allow write for uploads
+      allow read: if true;
+      allow write: if request.resource.size < 5 * 1024 * 1024 // 5MB max
+                   && request.resource.contentType.matches('image/.*');
+    }
+
+    // Rules for Guest Selfies
+    match /selfies/{allPaths=**} {
+      allow read: if true;
+      allow write: if request.resource.size < 2 * 1024 * 1024 // 2MB max
+                   && request.resource.contentType.matches('image/.*');
     }
   }
 }

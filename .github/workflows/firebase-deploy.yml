@@ -27,9 +27,9 @@ jobs:
         with:
           credentials_json: '${{ secrets.FIREBASE_SERVICE_ACCOUNT_VINYASANILAYA_WEBSITE }}'
 
-      # Deploys Firestore Rules
-      - name: Deploy Firestore Rules
-        run: npx firebase-tools deploy --only firestore:rules --project vinyasanilaya-website
+      # Deploys Firestore and Storage Rules
+      - name: Deploy Firestore and Storage Rules
+        run: npx firebase-tools deploy --only firestore:rules,storage --project vinyasanilaya-website
 
       - name: Build Summary
         run: |
