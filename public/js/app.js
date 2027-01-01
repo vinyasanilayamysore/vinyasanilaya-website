@@ -68,6 +68,56 @@ async function convertAndCompressToBase64(file) {
   });
 }
 
+async function createAadhaarOcrVariants(base64Data) {
+  return new Promise((resolve, reject) => {
+    const img = new Image();
+    img.onload = () => {
+      const maxDimension = 2000;
+      const sourceDimension = Math.max(img.width, img.height);
+      const scale = sourceDimension > maxDimension
+        ? maxDimension / sourceDimension
+        : Math.max(1, 1600 / sourceDimension);
+      const width = Math.max(1, Math.round(img.width * scale));
+      const height = Math.max(1, Math.round(img.height * scale));
+      const canvas = document.createElement('canvas');
+      canvas.width = width;
+      canvas.height = height;
+
+      const ctx = canvas.getContext('2d', { willReadFrequently: true });
+      ctx.imageSmoothingEnabled = true;
+      ctx.imageSmoothingQuality = 'high';
+      ctx.drawImage(img, 0, 0, width, height);
+
+      const original = ctx.getImageData(0, 0, width, height);
+      const grayscale = new ImageData(new Uint8ClampedArray(original.data), width, height);
+      const threshold = new ImageData(new Uint8ClampedArray(original.data), width, height);
+
+      for (let i = 0; i < grayscale.data.length; i += 4) {
+        const gray = original.data[i] * 0.299
+          + original.data[i + 1] * 0.587
+          + original.data[i + 2] * 0.114;
+        const enhanced = Math.max(0, Math.min(255, (gray - 128) * 1.35 + 128));
+        grayscale.data[i] = enhanced;
+        grayscale.data[i + 1] = enhanced;
+        grayscale.data[i + 2] = enhanced;
+
+        const thresholdValue = enhanced >= 150 ? 255 : 0;
+        threshold.data[i] = thresholdValue;
+        threshold.data[i + 1] = thresholdValue;
+        threshold.data[i + 2] = thresholdValue;
+      }
+
+      ctx.putImageData(grayscale, 0, 0);
+      const grayscaleVariant = canvas.toDataURL('image/jpeg', 0.92);
+      ctx.putImageData(threshold, 0, 0);
+      const thresholdVariant = canvas.toDataURL('image/jpeg', 0.92);
+      resolve([grayscaleVariant, thresholdVariant]);
+    };
+    img.onerror = reject;
+    img.src = base64Data;
+  });
+}
+
 // Helper to convert dataURL to Blob for Firebase Storage
 function dataURLToBlob(dataURL) {
   const byteString = atob(dataURL.split(',')[1]);
@@ -297,8 +347,55 @@ async function extractTextFromImage(base64Data) {
  */
 async function executeOcrFlow(frontBase64, backBase64, idType, nationality) {
   try {
-    const frontText = frontBase64 ? await extractTextFromImage(frontBase64) : "";
-    const backText = backBase64 ? await extractTextFromImage(backBase64) : "";
+    async function extractBestAadhaarText(base64Data) {
+      if (!base64Data) return "";
+
+      const originalText = await extractTextFromImage(base64Data);
+      if (idType !== "Aadhaar") return originalText;
+
+      const aadhaarIndicators = [
+        "AADHAAR", "AADHAR", "UNIQUE IDENTIFICATION", "UIDAI",
+        "UIDAI.GOV.IN", "आधार", "ಆಧಾರ್"
+      ];
+      const upperOriginal = originalText.toUpperCase();
+      const originalHasIndicator = aadhaarIndicators.some(indicator =>
+        upperOriginal.includes(indicator)
+      );
+      const originalHas12Digits = /\b\d{4}[\s-]?\d{4}[\s-]?\d{4}\b/.test(originalText)
+        || /\d{12}/.test(originalText.replace(/[^0-9]/g, ""));
+
+      if (originalText.length >= 40 && (originalHasIndicator || originalHas12Digits)) {
+        return originalText;
+      }
+
+      try {
+        const variants = await createAadhaarOcrVariants(base64Data);
+        const variantTexts = await Promise.all(variants.map(extractTextFromImage));
+        const candidates = [originalText, ...variantTexts];
+
+        return candidates.reduce((best, candidate) => {
+          const upperCandidate = candidate.toUpperCase();
+          const candidateHasIndicator = aadhaarIndicators.some(indicator =>
+            upperCandidate.includes(indicator)
+          );
+          const candidateHas12Digits = /\b\d{4}[\s-]?\d{4}[\s-]?\d{4}\b/.test(candidate)
+            || /\d{12}/.test(candidate.replace(/[^0-9]/g, ""));
+          const bestScore = best.length + (aadhaarIndicators.some(indicator =>
+            best.toUpperCase().includes(indicator)
+          ) ? 500 : 0);
+          const candidateScore = candidate.length + (candidateHasIndicator || candidateHas12Digits ? 500 : 0);
+          return candidateScore > bestScore ? candidate : best;
+        }, "");
+      } catch (error) {
+        console.warn("Could not create Aadhaar OCR variants:", error);
+        return originalText;
+      }
+    }
+
+    const [frontText, backText] = await Promise.all([
+      extractBestAadhaarText(frontBase64),
+      extractBestAadhaarText(backBase64)
+    ]);
 
     const combinedRawText = `${frontText}\n${backText}`.trim();
 
@@ -308,12 +405,21 @@ async function executeOcrFlow(frontBase64, backBase64, idType, nationality) {
 
     const upperText = combinedRawText.toUpperCase();
 
-    // Specific Aadhaar Verification Check
+    // Expanded Aadhaar Verification Check (English and common regional wording)
     if (idType === "Aadhaar") {
-      const hasAadhaarKeyword = upperText.includes("AADHAAR") || upperText.includes("AADHAR");
-      
-      if (!hasAadhaarKeyword) {
-        throw new Error("Aadhaar card not recognized. Please upload clear, well-lit images of both the front and back sides for verification.");
+      const aadhaarIndicators = [
+        "AADHAAR", "AADHAR", "UNIQUE IDENTIFICATION", "UIDAI",
+        "UIDAI.GOV.IN", "आधार", "ಆಧಾರ್"
+      ];
+      const hasAadhaarIndicator = aadhaarIndicators.some(indicator =>
+        upperText.includes(indicator)
+      );
+      const has12DigitPattern = /\b\d{4}[\s-]?\d{4}[\s-]?\d{4}\b/.test(combinedRawText)
+        || /\d{12}/.test(combinedRawText.replace(/[^0-9]/g, ""));
+      const hasMaskedAadhaarPattern = /\b(?:[X\d][\s-]?){11}[X\d]\b/i.test(combinedRawText);
+
+      if (!hasAadhaarIndicator && !has12DigitPattern && !hasMaskedAadhaarPattern) {
+        throw new Error("Aadhaar card not recognized. Please upload clear, well-lit, upright images of both the front and back sides for verification.");
       }
     }
 
@@ -371,7 +477,7 @@ function parseAadhaarData(rawText) {
   const containsAadhaarKeyword = aadhaarKeywords.some(kw => upperRawText.includes(kw));
   
   // Regex to check if a 12-digit ID or 4-digit masked/redacted pattern exists
-  const hasAadhaarPattern = /(\b[X\d]{4}\s[X\d]{4}\s\d{4}\b)|(\b\d{4}\b$)/i.test(rawText);
+  const hasAadhaarPattern = /\b(?:[X\d][\s-]?){11}[X\d]\b|\b\d{4}\b$/i.test(rawText);
 
   if (containsForbidden) {
     throw new Error("The uploaded document appears to be a different identity card. Please upload a valid Aadhaar card image.");
@@ -386,7 +492,7 @@ function parseAadhaarData(rawText) {
   const standardizedText = rawText.replace(/[x*×K]/g, 'X');
 
   // 2. ID Extraction Strategy
-  const idRegex = /(\b[X\d]{4}\s[X\d]{4}\s\d{4}\b)|(\b\d{4}\b$)/gm;
+  const idRegex = /\b(?:[X\d][\s-]?){11}[X\d]\b|\b\d{4}\b$/gm;
   const matches = standardizedText.match(idRegex) || [];
   let idNumber = "";
   let fallbackId = "";
@@ -394,7 +500,7 @@ function parseAadhaarData(rawText) {
 
   for (let i = 0; i < matches.length; i++) {
     let candidate = matches[i].trim();
-    let cleanDigits = candidate.replace(/\s/g, "");
+    let cleanDigits = candidate.replace(/[\s-]/g, "");
 
     if (cleanDigits.length === 12) {
       const matchIndex = standardizedText.indexOf(candidate);
