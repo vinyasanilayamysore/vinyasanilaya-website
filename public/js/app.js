@@ -769,7 +769,11 @@ function parseDrivingLicenseData(combinedText) {
   let capturingAddress = false;
   let addressLines = [];
 
-  const noiseKeywords = ["TRANSPORT", "DATE", "BIRTH", "D.O.B", "ISSUE", "EXPIRY", "VALID", "ADDRESS", "S/O", "D/O", "W/O", "FATHER", "HUSBAND", "COV", "DOI", "INDIA", "CARD"];
+  const noiseKeywords = [
+    "TRANSPORT", "DATE", "BIRTH", "D.O.B", "DOB", "ISSUE", "EXPIRY", "VALID",
+    "ADDRESS", "S/O", "D/O", "W/O", "FATHER", "HUSBAND", "COV", "DOI", "INDIA",
+    "CARD", "SIGN", "HOLDER", "AUTHORITY", "LICENCING", "LICENSING", "FORM", "RULE"
+  ];
   const stopKeywords = ["VALID", "TILL", "SIGN", "DOI", "COV", "AUTHORITY", "BLOOD", "B.G"];
 
   for (let i = 0; i < lines.length; i++) {
@@ -778,24 +782,37 @@ function parseDrivingLicenseData(combinedText) {
     const cleanLine = line.replace(/[^\x00-\x7F]/g, "").trim();
 
     if (detectedName === "Not found") {
-      const isNameLine = /N[A-Z0-4\s]{2,3}E|HOLDER/i.test(upperLine);
+      // Never treat signature/authority lines as a name label
+      const isSignatureLine = /SIGN|AUTHORITY|LICENCING|LICENSING/i.test(upperLine);
+      const isNameLine = !isSignatureLine && (/\bNAME\b/i.test(upperLine) || /HOLDER'?S?\s+NAME/i.test(upperLine));
+
       if (isNameLine) {
         let potentialName = line.includes(":") ? line.split(":").pop().trim() : "";
 
+        // If OCR puts "NAME" on one line and the actual name on a nearby line
         let searchOffset = 1;
-        while (potentialName.length < 3 && searchOffset <= 3 && (i + searchOffset) < lines.length) {
-          const candidate = lines[i + searchOffset].trim();
+        while (potentialName.length < 3 && searchOffset <= 4 && (i + searchOffset) < lines.length) {
+          const candidate = lines[i + searchOffset].replace(/^[:\s\-]+/, "").trim();
           const isDate = /\d{2}[\/\-]\d{2}[\/\-]\d{4}/.test(candidate);
           const isNoise = noiseKeywords.some(word => candidate.toUpperCase().includes(word));
           const hasNumbers = /\d/.test(candidate);
 
           if (candidate.length > 3 && !isDate && !isNoise && !hasNumbers) {
             potentialName = candidate;
+            break;
           }
           searchOffset++;
         }
-        const cleanNameResult = potentialName.replace(/[^\x00-\x7F]/g, "").replace(/^[:\s\-]+/, "").trim();
-        if (cleanNameResult.length > 3) detectedName = cleanNameResult.toUpperCase();
+
+        const cleanNameResult = potentialName
+          .replace(/[^\x00-\x7F]/g, "")
+          .replace(/^[:\s\-]+/, "")
+          .trim();
+
+        const resultIsNoise = noiseKeywords.some(word => cleanNameResult.toUpperCase().includes(word));
+        if (cleanNameResult.length > 3 && !resultIsNoise) {
+          detectedName = cleanNameResult.toUpperCase();
+        }
       }
     }
 
