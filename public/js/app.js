@@ -68,6 +68,56 @@ async function convertAndCompressToBase64(file) {
   });
 }
 
+async function createAadhaarOcrVariants(base64Data) {
+  return new Promise((resolve, reject) => {
+    const img = new Image();
+    img.onload = () => {
+      const maxDimension = 2000;
+      const sourceDimension = Math.max(img.width, img.height);
+      const scale = sourceDimension > maxDimension
+        ? maxDimension / sourceDimension
+        : Math.max(1, 1600 / sourceDimension);
+      const width = Math.max(1, Math.round(img.width * scale));
+      const height = Math.max(1, Math.round(img.height * scale));
+      const canvas = document.createElement('canvas');
+      canvas.width = width;
+      canvas.height = height;
+
+      const ctx = canvas.getContext('2d', { willReadFrequently: true });
+      ctx.imageSmoothingEnabled = true;
+      ctx.imageSmoothingQuality = 'high';
+      ctx.drawImage(img, 0, 0, width, height);
+
+      const original = ctx.getImageData(0, 0, width, height);
+      const grayscale = new ImageData(new Uint8ClampedArray(original.data), width, height);
+      const threshold = new ImageData(new Uint8ClampedArray(original.data), width, height);
+
+      for (let i = 0; i < grayscale.data.length; i += 4) {
+        const gray = original.data[i] * 0.299
+          + original.data[i + 1] * 0.587
+          + original.data[i + 2] * 0.114;
+        const enhanced = Math.max(0, Math.min(255, (gray - 128) * 1.35 + 128));
+        grayscale.data[i] = enhanced;
+        grayscale.data[i + 1] = enhanced;
+        grayscale.data[i + 2] = enhanced;
+
+        const thresholdValue = enhanced >= 150 ? 255 : 0;
+        threshold.data[i] = thresholdValue;
+        threshold.data[i + 1] = thresholdValue;
+        threshold.data[i + 2] = thresholdValue;
+      }
+
+      ctx.putImageData(grayscale, 0, 0);
+      const grayscaleVariant = canvas.toDataURL('image/jpeg', 0.92);
+      ctx.putImageData(threshold, 0, 0);
+      const thresholdVariant = canvas.toDataURL('image/jpeg', 0.92);
+      resolve([grayscaleVariant, thresholdVariant]);
+    };
+    img.onerror = reject;
+    img.src = base64Data;
+  });
+}
+
 // Helper to convert dataURL to Blob for Firebase Storage
 function dataURLToBlob(dataURL) {
   const byteString = atob(dataURL.split(',')[1]);
@@ -297,8 +347,55 @@ async function extractTextFromImage(base64Data) {
  */
 async function executeOcrFlow(frontBase64, backBase64, idType, nationality) {
   try {
-    const frontText = frontBase64 ? await extractTextFromImage(frontBase64) : "";
-    const backText = backBase64 ? await extractTextFromImage(backBase64) : "";
+    async function extractBestAadhaarText(base64Data) {
+      if (!base64Data) return "";
+
+      const originalText = await extractTextFromImage(base64Data);
+      if (idType !== "Aadhaar") return originalText;
+
+      const aadhaarIndicators = [
+        "AADHAAR", "AADHAR", "UNIQUE IDENTIFICATION", "UIDAI",
+        "UIDAI.GOV.IN", "आधार", "ಆಧಾರ್"
+      ];
+      const upperOriginal = originalText.toUpperCase();
+      const originalHasIndicator = aadhaarIndicators.some(indicator =>
+        upperOriginal.includes(indicator)
+      );
+      const originalHas12Digits = /\b\d{4}[\s-]?\d{4}[\s-]?\d{4}\b/.test(originalText)
+        || /\d{12}/.test(originalText.replace(/[^0-9]/g, ""));
+
+      if (originalText.length >= 40 && (originalHasIndicator || originalHas12Digits)) {
+        return originalText;
+      }
+
+      try {
+        const variants = await createAadhaarOcrVariants(base64Data);
+        const variantTexts = await Promise.all(variants.map(extractTextFromImage));
+        const candidates = [originalText, ...variantTexts];
+
+        return candidates.reduce((best, candidate) => {
+          const upperCandidate = candidate.toUpperCase();
+          const candidateHasIndicator = aadhaarIndicators.some(indicator =>
+            upperCandidate.includes(indicator)
+          );
+          const candidateHas12Digits = /\b\d{4}[\s-]?\d{4}[\s-]?\d{4}\b/.test(candidate)
+            || /\d{12}/.test(candidate.replace(/[^0-9]/g, ""));
+          const bestScore = best.length + (aadhaarIndicators.some(indicator =>
+            best.toUpperCase().includes(indicator)
+          ) ? 500 : 0);
+          const candidateScore = candidate.length + (candidateHasIndicator || candidateHas12Digits ? 500 : 0);
+          return candidateScore > bestScore ? candidate : best;
+        }, "");
+      } catch (error) {
+        console.warn("Could not create Aadhaar OCR variants:", error);
+        return originalText;
+      }
+    }
+
+    const [frontText, backText] = await Promise.all([
+      extractBestAadhaarText(frontBase64),
+      extractBestAadhaarText(backBase64)
+    ]);
 
     const combinedRawText = `${frontText}\n${backText}`.trim();
 
@@ -308,12 +405,44 @@ async function executeOcrFlow(frontBase64, backBase64, idType, nationality) {
 
     const upperText = combinedRawText.toUpperCase();
 
-    // Specific Aadhaar Verification Check
+    // Expanded Aadhaar Verification Check (English and common regional wording)
     if (idType === "Aadhaar") {
-      const hasAadhaarKeyword = upperText.includes("AADHAAR") || upperText.includes("AADHAR");
-      
-      if (!hasAadhaarKeyword) {
-        throw new Error("Aadhaar card not recognized. Please upload clear, well-lit images of both the front and back sides for verification.");
+      const aadhaarIndicators = [
+        "AADHAAR", "AADHAR", "UNIQUE IDENTIFICATION", "UIDAI",
+        "UIDAI.GOV.IN", "आधार", "ಆಧಾರ್"
+      ];
+      const hasAadhaarIndicator = aadhaarIndicators.some(indicator =>
+        upperText.includes(indicator)
+      );
+      const has12DigitPattern = /\b\d{4}[\s-]?\d{4}[\s-]?\d{4}\b/.test(combinedRawText)
+        || /\d{12}/.test(combinedRawText.replace(/[^0-9]/g, ""));
+      const hasMaskedAadhaarPattern = /\b(?:[X\d][\s-]?){11}[X\d]\b/i.test(combinedRawText);
+
+      if (!hasAadhaarIndicator && !has12DigitPattern && !hasMaskedAadhaarPattern) {
+        throw new Error("Aadhaar card not recognized. Please upload clear, well-lit, upright images of both the front and back sides for verification.");
+      }
+    }
+
+    // Driving Licences are only available to Indian guests.
+    if (idType === "DL") {
+      if (nationality !== "Indian") {
+        throw new Error("Driving License is only available for Indian guests.");
+      }
+
+      const dlIndicators = [
+        "DRIVING LICENCE", "DRIVING LICENSE", "UNION MOTOR",
+        "TRANSPORT DEPARTMENT", "MOTOR VEHICLES", "DL NO",
+        "LICENCE NO", "LICENSE NO", "AUTHORITY TO DRIVE",
+        "MCWG", "LMV"
+      ];
+      const hasDlIndicator = dlIndicators.some(indicator =>
+        upperText.includes(indicator)
+      );
+      const hasDlPattern = /\b[A-Z]{2}[\s-]?\d{2}[\s-]?\d{4}[\s-]?\d{5,7}\b/i.test(upperText)
+        || /\b[A-Z]{2}\d{11,14}\b/i.test(upperText.replace(/\s/g, ""));
+
+      if (!hasDlIndicator && !hasDlPattern) {
+        throw new Error("Driving License not recognized. Please upload clear, well-lit images of both the front and back sides.");
       }
     }
 
@@ -371,7 +500,7 @@ function parseAadhaarData(rawText) {
   const containsAadhaarKeyword = aadhaarKeywords.some(kw => upperRawText.includes(kw));
   
   // Regex to check if a 12-digit ID or 4-digit masked/redacted pattern exists
-  const hasAadhaarPattern = /(\b[X\d]{4}\s[X\d]{4}\s\d{4}\b)|(\b\d{4}\b$)/i.test(rawText);
+  const hasAadhaarPattern = /\b(?:[X\d][\s-]?){11}[X\d]\b|\b\d{4}\b$/i.test(rawText);
 
   if (containsForbidden) {
     throw new Error("The uploaded document appears to be a different identity card. Please upload a valid Aadhaar card image.");
@@ -386,7 +515,7 @@ function parseAadhaarData(rawText) {
   const standardizedText = rawText.replace(/[x*×K]/g, 'X');
 
   // 2. ID Extraction Strategy
-  const idRegex = /(\b[X\d]{4}\s[X\d]{4}\s\d{4}\b)|(\b\d{4}\b$)/gm;
+  const idRegex = /\b(?:[X\d][\s-]?){11}[X\d]\b|\b\d{4}\b$/gm;
   const matches = standardizedText.match(idRegex) || [];
   let idNumber = "";
   let fallbackId = "";
@@ -394,7 +523,7 @@ function parseAadhaarData(rawText) {
 
   for (let i = 0; i < matches.length; i++) {
     let candidate = matches[i].trim();
-    let cleanDigits = candidate.replace(/\s/g, "");
+    let cleanDigits = candidate.replace(/[\s-]/g, "");
 
     if (cleanDigits.length === 12) {
       const matchIndex = standardizedText.indexOf(candidate);
@@ -597,18 +726,54 @@ function parseVoterIDData(rawText) {
 }
 
 function parseDrivingLicenseData(combinedText) {
-  const lines = combinedText.split('\n').map(l => l.trim()).filter(l => l.length > 1);
+  const upperRawText = combinedText ? combinedText.toUpperCase().trim() : "";
 
-  const dlPattern = /([A-Z]{2}\d{2})[\s\-]?(\d{4})[\s\-]?(\d{5,7})/i;
+  if (!upperRawText || upperRawText.length < 20) {
+    throw new Error("No readable text detected. Please upload clear photos of your Driving License.");
+  }
+
+  const forbiddenKeywords = [
+    "AADHAAR", "AADHAR", "UIDAI", "UNIQUE IDENTIFICATION",
+    "PASSPORT", "ELECTION COMMISSION", "VOTER ID", "INCOME TAX DEPARTMENT"
+  ];
+  if (forbiddenKeywords.some(keyword => upperRawText.includes(keyword))) {
+    throw new Error("The uploaded document appears to be a different ID card. Please upload a valid Driving License.");
+  }
+
+  const dlIndicators = [
+    "DRIVING LICENCE", "DRIVING LICENSE", "MOTOR VEHICLE",
+    "TRANSPORT DEPARTMENT", "DL NO", "LICENCE NO", "LICENSE NO",
+    "LMV", "MCWG"
+  ];
+  const hasDlKeyword = dlIndicators.some(keyword => upperRawText.includes(keyword));
+  const lines = combinedText.split('\n').map(line => line.trim()).filter(line => line.length > 1);
+
+  const dlPattern = /([A-Z]{2})[\s-]?(\d{2})[\s-]?(\d{4})[\s-]?(\d{5,7})/i;
   const dlMatch = combinedText.match(dlPattern);
-  let idNumber = dlMatch ? (dlMatch[1] + " " + dlMatch[2] + " " + dlMatch[3]).toUpperCase() : "";
+  const compactDlMatch = dlMatch ? null : lines.find(line => {
+    const compactLine = line.replace(/[\s-]/g, "").toUpperCase();
+    return /\b[A-Z]{2}\d{11,14}\b/.test(compactLine);
+  })?.replace(/[\s-]/g, "").match(/\b[A-Z]{2}\d{11,14}\b/i);
+  let idNumber = dlMatch
+    ? `${dlMatch[1]}${dlMatch[2]} ${dlMatch[3]} ${dlMatch[4]}`.toUpperCase()
+    : compactDlMatch
+      ? `${compactDlMatch[0].slice(0, 4)} ${compactDlMatch[0].slice(4, 8)} ${compactDlMatch[0].slice(8)}`
+      : "";
+
+  if (!hasDlKeyword && !dlMatch && !compactDlMatch) {
+    throw new Error("Invalid Driving License. Mandatory DL keywords or number were not detected.");
+  }
 
   let detectedName = "Not found";
   let detectedAddress = "Not found";
   let capturingAddress = false;
   let addressLines = [];
 
-  const noiseKeywords = ["TRANSPORT", "DATE", "BIRTH", "D.O.B", "ISSUE", "EXPIRY", "VALID", "ADDRESS", "S/O", "D/O", "W/O", "FATHER", "HUSBAND", "COV", "DOI", "INDIA", "CARD"];
+  const noiseKeywords = [
+    "TRANSPORT", "DATE", "BIRTH", "D.O.B", "DOB", "ISSUE", "EXPIRY", "VALID",
+    "ADDRESS", "S/O", "D/O", "W/O", "FATHER", "HUSBAND", "COV", "DOI", "INDIA",
+    "CARD", "SIGN", "HOLDER", "AUTHORITY", "LICENCING", "LICENSING", "FORM", "RULE"
+  ];
   const stopKeywords = ["VALID", "TILL", "SIGN", "DOI", "COV", "AUTHORITY", "BLOOD", "B.G"];
 
   for (let i = 0; i < lines.length; i++) {
@@ -617,24 +782,37 @@ function parseDrivingLicenseData(combinedText) {
     const cleanLine = line.replace(/[^\x00-\x7F]/g, "").trim();
 
     if (detectedName === "Not found") {
-      const isNameLine = /N[A-Z0-4\s]{2,3}E|HOLDER/i.test(upperLine);
+      // Never treat signature/authority lines as a name label
+      const isSignatureLine = /SIGN|AUTHORITY|LICENCING|LICENSING/i.test(upperLine);
+      const isNameLine = !isSignatureLine && (/\bNAME\b/i.test(upperLine) || /HOLDER'?S?\s+NAME/i.test(upperLine));
+
       if (isNameLine) {
         let potentialName = line.includes(":") ? line.split(":").pop().trim() : "";
 
+        // If OCR puts "NAME" on one line and the actual name on a nearby line
         let searchOffset = 1;
-        while (potentialName.length < 3 && searchOffset <= 3 && (i + searchOffset) < lines.length) {
-          const candidate = lines[i + searchOffset].trim();
+        while (potentialName.length < 3 && searchOffset <= 4 && (i + searchOffset) < lines.length) {
+          const candidate = lines[i + searchOffset].replace(/^[:\s\-]+/, "").trim();
           const isDate = /\d{2}[\/\-]\d{2}[\/\-]\d{4}/.test(candidate);
           const isNoise = noiseKeywords.some(word => candidate.toUpperCase().includes(word));
           const hasNumbers = /\d/.test(candidate);
 
           if (candidate.length > 3 && !isDate && !isNoise && !hasNumbers) {
             potentialName = candidate;
+            break;
           }
           searchOffset++;
         }
-        const cleanNameResult = potentialName.replace(/[^\x00-\x7F]/g, "").replace(/^[:\s\-]+/, "").trim();
-        if (cleanNameResult.length > 3) detectedName = cleanNameResult.toUpperCase();
+
+        const cleanNameResult = potentialName
+          .replace(/[^\x00-\x7F]/g, "")
+          .replace(/^[:\s\-]+/, "")
+          .trim();
+
+        const resultIsNoise = noiseKeywords.some(word => cleanNameResult.toUpperCase().includes(word));
+        if (cleanNameResult.length > 3 && !resultIsNoise) {
+          detectedName = cleanNameResult.toUpperCase();
+        }
       }
     }
 
@@ -665,6 +843,10 @@ function parseDrivingLicenseData(combinedText) {
 
   if (addressLines.length > 0) {
     detectedAddress = addressLines.join(", ").replace(/[:]/g, "").replace(/,\s*,/g, ",").trim();
+  }
+
+  if (!idNumber && detectedName === "Not found") {
+    throw new Error("Could not extract valid Driving License details. Please upload a clearer photo.");
   }
 
   return { name: detectedName, idNumber: idNumber, address: detectedAddress, raw: combinedText };
@@ -1634,7 +1816,7 @@ function updateScanButtonState() {
 /**
  * Dynamic Govt ID Type Dropdown Manager
  */
-function updateIdOptions() {
+window.updateIdOptions = function updateIdOptions() {
   const natIndianRadio = document.getElementById('natIndian');
   const isIndian = natIndianRadio ? natIndianRadio.checked : true;
   const idSelect = document.getElementById('idType');
@@ -1643,22 +1825,28 @@ function updateIdOptions() {
 
   const aadhaarGuide = document.getElementById('aadhaarGuide');
   const passportGuide = document.getElementById('passportGuide');
+  const dlGuide = document.getElementById('dlGuide');
   
-  // Clear existing options
   idSelect.innerHTML = '';
 
   if (isIndian) {
-    // Restrict Indian guests to only Aadhaar Card as requested
     idSelect.options.add(new Option('Aadhaar Card', 'Aadhaar'));
-    if (aadhaarGuide) aadhaarGuide.classList.remove('d-none');
-    if (passportGuide) passportGuide.classList.add('d-none');
-  } else {
-    // Foreign guests are restricted to Passport
+    idSelect.options.add(new Option('Driving Licence', 'DL'));
     idSelect.options.add(new Option('Passport', 'Passport'));
-    if (aadhaarGuide) aadhaarGuide.classList.add('d-none');
-    if (passportGuide) passportGuide.classList.remove('d-none');
+  } else {
+    idSelect.options.add(new Option('Passport', 'Passport'));
   }
-}
+
+  idSelect.onchange = window.updateIdGuide;
+  window.updateIdGuide?.();
+};
+
+window.updateIdGuide = function updateIdGuide() {
+  const idType = document.getElementById('idType')?.value;
+  document.getElementById('aadhaarGuide')?.classList.toggle('d-none', idType !== 'Aadhaar');
+  document.getElementById('passportGuide')?.classList.toggle('d-none', idType !== 'Passport');
+  document.getElementById('dlGuide')?.classList.toggle('d-none', idType !== 'DL');
+};
 
 /**
  * Consolidated Initializations & Event Binding
@@ -1670,13 +1858,13 @@ document.addEventListener('DOMContentLoaded', function() {
     natIndianRadio.checked = true;
   }
   
-  if (typeof updateIdOptions === 'function') {
-    updateIdOptions();
+  if (typeof window.updateIdOptions === 'function') {
+    window.updateIdOptions();
   }
 
   const nationalityRadios = document.querySelectorAll('input[name="nationality"]');
   nationalityRadios.forEach(radio => {
-    radio.addEventListener('change', updateIdOptions);
+    radio.addEventListener('change', window.updateIdOptions);
   });
 
   // --- 2. SEARCH BUTTON & ENTER KEY BINDINGS ---
