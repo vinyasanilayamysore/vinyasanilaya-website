@@ -423,6 +423,29 @@ async function executeOcrFlow(frontBase64, backBase64, idType, nationality) {
       }
     }
 
+    // Driving Licences are only available to Indian guests.
+    if (idType === "DL") {
+      if (nationality !== "Indian") {
+        throw new Error("Driving License is only available for Indian guests.");
+      }
+
+      const dlIndicators = [
+        "DRIVING LICENCE", "DRIVING LICENSE", "UNION MOTOR",
+        "TRANSPORT DEPARTMENT", "MOTOR VEHICLES", "DL NO",
+        "LICENCE NO", "LICENSE NO", "AUTHORITY TO DRIVE",
+        "MCWG", "LMV"
+      ];
+      const hasDlIndicator = dlIndicators.some(indicator =>
+        upperText.includes(indicator)
+      );
+      const hasDlPattern = /\b[A-Z]{2}[\s-]?\d{2}[\s-]?\d{4}[\s-]?\d{5,7}\b/i.test(upperText)
+        || /\b[A-Z]{2}\d{11,14}\b/i.test(upperText.replace(/\s/g, ""));
+
+      if (!hasDlIndicator && !hasDlPattern) {
+        throw new Error("Driving License not recognized. Please upload clear, well-lit images of both the front and back sides.");
+      }
+    }
+
     // Specific Passport Verification Check (Similar to Aadhaar logic)
     if (idType === "Passport") {
       const hasPassportIndicator = upperText.includes("PASSPORT") || upperText.includes("पासपोर्ट") || upperText.includes("REPUBLIC") || /P<[A-Z0-9<]+/i.test(upperText) || upperText.includes("FILE NO");
@@ -703,11 +726,43 @@ function parseVoterIDData(rawText) {
 }
 
 function parseDrivingLicenseData(combinedText) {
-  const lines = combinedText.split('\n').map(l => l.trim()).filter(l => l.length > 1);
+  const upperRawText = combinedText ? combinedText.toUpperCase().trim() : "";
 
-  const dlPattern = /([A-Z]{2}\d{2})[\s\-]?(\d{4})[\s\-]?(\d{5,7})/i;
+  if (!upperRawText || upperRawText.length < 20) {
+    throw new Error("No readable text detected. Please upload clear photos of your Driving License.");
+  }
+
+  const forbiddenKeywords = [
+    "AADHAAR", "AADHAR", "UIDAI", "UNIQUE IDENTIFICATION",
+    "PASSPORT", "ELECTION COMMISSION", "VOTER ID", "INCOME TAX DEPARTMENT"
+  ];
+  if (forbiddenKeywords.some(keyword => upperRawText.includes(keyword))) {
+    throw new Error("The uploaded document appears to be a different ID card. Please upload a valid Driving License.");
+  }
+
+  const dlIndicators = [
+    "DRIVING LICENCE", "DRIVING LICENSE", "MOTOR VEHICLE",
+    "TRANSPORT DEPARTMENT", "DL NO", "LICENCE NO", "LICENSE NO",
+    "LMV", "MCWG"
+  ];
+  const hasDlKeyword = dlIndicators.some(keyword => upperRawText.includes(keyword));
+  const lines = combinedText.split('\n').map(line => line.trim()).filter(line => line.length > 1);
+
+  const dlPattern = /([A-Z]{2})[\s-]?(\d{2})[\s-]?(\d{4})[\s-]?(\d{5,7})/i;
   const dlMatch = combinedText.match(dlPattern);
-  let idNumber = dlMatch ? (dlMatch[1] + " " + dlMatch[2] + " " + dlMatch[3]).toUpperCase() : "";
+  const compactDlMatch = dlMatch ? null : lines.find(line => {
+    const compactLine = line.replace(/[\s-]/g, "").toUpperCase();
+    return /\b[A-Z]{2}\d{11,14}\b/.test(compactLine);
+  })?.replace(/[\s-]/g, "").match(/\b[A-Z]{2}\d{11,14}\b/i);
+  let idNumber = dlMatch
+    ? `${dlMatch[1]}${dlMatch[2]} ${dlMatch[3]} ${dlMatch[4]}`.toUpperCase()
+    : compactDlMatch
+      ? `${compactDlMatch[0].slice(0, 4)} ${compactDlMatch[0].slice(4, 8)} ${compactDlMatch[0].slice(8)}`
+      : "";
+
+  if (!hasDlKeyword && !dlMatch && !compactDlMatch) {
+    throw new Error("Invalid Driving License. Mandatory DL keywords or number were not detected.");
+  }
 
   let detectedName = "Not found";
   let detectedAddress = "Not found";
@@ -771,6 +826,10 @@ function parseDrivingLicenseData(combinedText) {
 
   if (addressLines.length > 0) {
     detectedAddress = addressLines.join(", ").replace(/[:]/g, "").replace(/,\s*,/g, ",").trim();
+  }
+
+  if (!idNumber && detectedName === "Not found") {
+    throw new Error("Could not extract valid Driving License details. Please upload a clearer photo.");
   }
 
   return { name: detectedName, idNumber: idNumber, address: detectedAddress, raw: combinedText };
@@ -1740,7 +1799,7 @@ function updateScanButtonState() {
 /**
  * Dynamic Govt ID Type Dropdown Manager
  */
-function updateIdOptions() {
+window.updateIdOptions = function updateIdOptions() {
   const natIndianRadio = document.getElementById('natIndian');
   const isIndian = natIndianRadio ? natIndianRadio.checked : true;
   const idSelect = document.getElementById('idType');
@@ -1749,22 +1808,28 @@ function updateIdOptions() {
 
   const aadhaarGuide = document.getElementById('aadhaarGuide');
   const passportGuide = document.getElementById('passportGuide');
+  const dlGuide = document.getElementById('dlGuide');
   
-  // Clear existing options
   idSelect.innerHTML = '';
 
   if (isIndian) {
-    // Restrict Indian guests to only Aadhaar Card as requested
     idSelect.options.add(new Option('Aadhaar Card', 'Aadhaar'));
-    if (aadhaarGuide) aadhaarGuide.classList.remove('d-none');
-    if (passportGuide) passportGuide.classList.add('d-none');
-  } else {
-    // Foreign guests are restricted to Passport
+    idSelect.options.add(new Option('Driving Licence', 'DL'));
     idSelect.options.add(new Option('Passport', 'Passport'));
-    if (aadhaarGuide) aadhaarGuide.classList.add('d-none');
-    if (passportGuide) passportGuide.classList.remove('d-none');
+  } else {
+    idSelect.options.add(new Option('Passport', 'Passport'));
   }
-}
+
+  idSelect.onchange = window.updateIdGuide;
+  window.updateIdGuide?.();
+};
+
+window.updateIdGuide = function updateIdGuide() {
+  const idType = document.getElementById('idType')?.value;
+  document.getElementById('aadhaarGuide')?.classList.toggle('d-none', idType !== 'Aadhaar');
+  document.getElementById('passportGuide')?.classList.toggle('d-none', idType !== 'Passport');
+  document.getElementById('dlGuide')?.classList.toggle('d-none', idType !== 'DL');
+};
 
 /**
  * Consolidated Initializations & Event Binding
@@ -1776,13 +1841,13 @@ document.addEventListener('DOMContentLoaded', function() {
     natIndianRadio.checked = true;
   }
   
-  if (typeof updateIdOptions === 'function') {
-    updateIdOptions();
+  if (typeof window.updateIdOptions === 'function') {
+    window.updateIdOptions();
   }
 
   const nationalityRadios = document.querySelectorAll('input[name="nationality"]');
   nationalityRadios.forEach(radio => {
-    radio.addEventListener('change', updateIdOptions);
+    radio.addEventListener('change', window.updateIdOptions);
   });
 
   // --- 2. SEARCH BUTTON & ENTER KEY BINDINGS ---
